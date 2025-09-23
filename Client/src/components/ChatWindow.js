@@ -86,20 +86,13 @@ export default function ChatWindow() {
     setLoading(true);
 
     try {
-      const payload = { userId: 'frontend-user', message: q };
-      const res = await axios.post(`${API_BASE}/api/chat/message`, payload);
+      const payload = { faqId: suggestion.faqId };
+      const res = await axios.post(`${API_BASE}/api/chat/answer`, payload);
       if (res.data && res.data.success) {
-        const data = res.data.data || res.data;
-        if (data.found) {
-          pushMessage({ from: 'bot', html: data.answer, text: null, question: data.question });
-        } else {
-          pushMessage({
-            from: 'bot',
-            text: data.message || 'No answer found.'
-          });
-        }
+        const data = res.data.data;
+        pushMessage({ from: 'bot', html: data.answer, text: null, question: data.question });
       } else {
-        pushMessage({ from: 'bot', text: 'Chatbot error on suggestion.' });
+        pushMessage({ from: 'bot', text: 'No answer found for this question.' });
       }
     } catch (err) {
       console.error('Suggestion click error', err);

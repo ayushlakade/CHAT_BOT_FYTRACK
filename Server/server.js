@@ -22,8 +22,9 @@ const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/chat_bot_d
   }
 
   const app = express();
-  app.use(bodyParser.json());
   app.use(cors());
+  app.use(bodyParser.json());
+  
 
   app.use('/api/chat', chatRouter);
 

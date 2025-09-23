@@ -1,24 +1,10 @@
 const FaqDocument = require('../models/Faq');
 const { tokenize, normalizeText } = require('../utils/textUtils');
+const cheerio = require("cheerio");
 
 class MatcherService {
-  constructor() {
-    // nothing to init yet
-  }
+  constructor() { }
 
-  // existing matching methods...
-
-  async getAllFaqs() {
-    try {
-      const faqs = await FaqDocument.find({}).lean();
-      return faqs;
-    } catch (err) {
-      console.error('Error fetching FAQs:', err);
-      throw new Error('Database query failed');
-    }
-  }
-  
-  // Compute Jaccard similarity between two token arrays
   _jaccardScore(tokensA, tokensB) {
     const setA = new Set(tokensA);
     const setB = new Set(tokensB);
@@ -28,111 +14,107 @@ class MatcherService {
     return intersection / union;
   }
 
-  // fetch FAQs and return best match (score and suggestions)
-  async findBestMatchFor(query, topN = 3) {
-    const rawFaqs = await FaqDocument.find({}).lean();
-    if (!rawFaqs || rawFaqs.length === 0) {
-      return {
-        matched: null,
-        score: 0,
-        suggestions: [],
-        message: 'No FAQs available in the database.'
-      };
-    }
+  async findBestMatches(query, topN = 5) {
+    const faqs = await FaqDocument.find({}).lean();
+    if (!faqs || faqs.length === 0) return [];
 
     const userNorm = normalizeText(query);
     const userTokens = tokenize(userNorm);
 
-    const scored = rawFaqs.map(f => {
+    return faqs.map(f => {
       const faqNorm = normalizeText(f.question);
       const faqTokens = tokenize(faqNorm);
 
-      // base score: jaccard
-      let base = this._jaccardScore(userTokens, faqTokens);
+      let score = this._jaccardScore(userTokens, faqTokens);
 
-      // boost: if faq question string contains user's phrase or vice versa
-      const exactPhraseMatch = faqNorm.includes(userNorm) || userNorm.includes(faqNorm);
-      if (exactPhraseMatch) base += 0.2;
+      // Boost if contains substring
+      if (faqNorm.includes(userNorm) || userNorm.includes(faqNorm)) score += 0.2;
 
-      // boost for keyword subset: if most user tokens are in faq tokens
+      // Boost if majority tokens matched
       if (userTokens.length > 0) {
-        const matchedCount = userTokens.filter(t => faqTokens.includes(t)).length;
-        if (matchedCount / userTokens.length >= 0.6) base += 0.15; // 60% tokens matched
+        const matched = userTokens.filter(t => faqTokens.includes(t)).length;
+        if (matched / userTokens.length >= 0.6) score += 0.15;
       }
-
-      // clamp to max 1
-      const finalScore = Math.min(base, 1);
 
       return {
         faqId: f.faqId,
         question: f.question,
         answer: f.answer,
-        category: f.category,
-        subCategory: f.subCategory,
-        score: finalScore
+        score: Math.min(score, 1)
       };
-    });
-
-    // sort descending by score
-    scored.sort((a, b) => b.score - a.score);
-
-    const best = scored[0];
-    // suggestions: topN question texts
-    const suggestions = scored.slice(0, topN).map(s => ({
-      faqId: s.faqId,
-      question: s.question,
-      score: s.score
-    }));
-
-    return {
-      matched: best,
-      suggestions
-    };
+    })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, topN);
   }
 
-  // public helper to return answer or suggestions
-  async answerFor(userQuestion) {
-    const result = await this.findBestMatchFor(userQuestion, 5);
-    const best = result.matched;
+  // 👇 For handling user input
+  // services/MatcherService.js
 
-    // threshold to consider "good match"
-    const GOOD_MATCH_THRESHOLD = 0.25; // tweakable
+  async getSuggestionsFor(userInput) {
+    const tokens = tokenize(normalizeText(userInput));
 
-    if (!best) {
+    // Case 1: only one token (one word search)
+    if (tokens.length <= 1) {
       return {
         found: false,
-        message: 'No FAQs found in the database.',
+        message: "I didn't understand. Please type a proper question.",
         suggestions: []
       };
     }
 
-    if (best.score >= GOOD_MATCH_THRESHOLD) {
-      return {
-        found: true,
-        faqId: best.faqId,
-        question: best.question,
-        answer: best.answer,
-        score: best.score
-      };
-    }
+    // Case 2: Multiple keywords → search DB for matches
+    const matches = await this.findBestMatches(userInput, 3);
 
-    // ✅ NEW: If user typed only one word → return suggestions, not answer
-    const userTokens = userQuestion.trim().split(/\s+/);
-    if (userTokens.length === 1) {
+    if (!matches || matches.length === 0) {
       return {
         found: false,
-        message: 'Your query is too short. Did you mean:',
-        suggestions: result.suggestions.slice(0, 3)
+        message: "No similar questions found. Try rephrasing your query.",
+        suggestions: []
       };
     }
 
-    // no good match: return top 3 suggestions
     return {
       found: false,
-      message: 'No exact answer found. Did you mean one of these?',
-      suggestions: result.suggestions.slice(0, 3)
+      message: "Did you mean one of these questions?",
+      suggestions: matches
+    };
+  }
+
+  _formatAnswerWithSteps(htmlAnswer) {
+    if (!htmlAnswer) return "";
+
+    const $ = cheerio.load(`<div id="wrapper">${htmlAnswer}</div>`); // wrap for safe parsing
+    let stepCounter = 1;
+
+    $("#wrapper").children().each((_, el) => {
+      let text = $(el).text().trim();
+      if (!text) return;
+      console.log("------------------------------------------",text);
+
+      // Remove any existing Step X
+      text = text.replace(/^\s*Step\s*\d+[:.-]?\s*/i, "").trim();
+
+      // Prepend step number
+
+      if(text) $(el).html(`<strong>Step ${stepCounter++}:</strong> ${text}`);
+
+    });
+
+    return $("#wrapper").html(); // return only inner HTML, not full document
+  }
+
+  // 👇 For returning the actual answer when user selects a question
+  async getAnswerByFaqId(faqId) {
+    const faq = await FaqDocument.findOne({ faqId }).lean();
+    if (!faq) return null;
+
+    return {
+      question: faq.question,
+      answer: this._formatAnswerWithSteps(faq.answer)  // ✅ Add step numbers
     };
   }
 }
 
 module.exports = MatcherService;
+
+
